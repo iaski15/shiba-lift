@@ -23,6 +23,19 @@ export const newDraft = (name: string, blocks: Block[], routineId?: number): Dra
 export const num = (s: string) => (s.trim() === '' ? undefined : Number(s.replace(',', '.')));
 
 export const SCHEMA = 6;
+export const HEVY_PUSH_ENABLED = 'hevy_push';
+export const HEVY_PUSH_QUEUE = 'hevy_push_queue';
+
+// Expo's shared connection lets other async writes join an open transaction.
+const writeTails = new WeakMap<SQLiteDatabase, Promise<void>>();
+export function serializeDbWrite<T>(db: SQLiteDatabase, write: () => Promise<T>): Promise<T> {
+  const result = (writeTails.get(db) ?? Promise.resolve()).then(write);
+  writeTails.set(db, result.then(() => {}, () => {}));
+  return result;
+}
+
+export const withDbTransaction = (db: SQLiteDatabase, write: () => Promise<void>) =>
+  serializeDbWrite(db, () => db.withTransactionAsync(write));
 
 export async function migrate(db: SQLiteDatabase) {
   const { user_version } = (await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version'))!;
@@ -62,7 +75,7 @@ async function v1(db: SQLiteDatabase) {
     CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT);
   `);
   const lib: { id: string; name: string; muscle: string; equipment: string }[] = require('../../assets/exercises.json');
-  await db.withTransactionAsync(async () => {
+  await withDbTransaction(db, async () => {
     const st = await db.prepareAsync('INSERT INTO exercises (id, name, muscle, equipment) VALUES (?, ?, ?, ?)');
     try {
       for (const e of lib) await st.executeAsync(e.id, e.name, e.muscle, e.equipment);
@@ -109,10 +122,12 @@ export function suggestFor(prev: PrevSet[], ex: Range, deload?: boolean): S[] {
   return [...prev.filter(s => s.warmup), ...suggest(prev.filter(s => !s.warmup), ex, deload)];
 }
 
-export async function saveWorkout(db: SQLiteDatabase, d: Draft) {
-  let id = 0;
-  await db.withTransactionAsync(async () => {
-    id = (await db.runAsync('INSERT INTO workouts (name, started_at, ended_at) VALUES (?, ?, ?)', d.name, d.startedAt, Date.now()))
+export async function saveWorkout(db: SQLiteDatabase, d: Draft, endedAt: number) {
+  let hevyQueued = false;
+  await withDbTransaction(db, async () => {
+    const deleted = await deleteMatchingDraft(db, d.startedAt);
+    if (!deleted.changes) throw new Error('This workout draft is no longer active.');
+    const id = (await db.runAsync('INSERT INTO workouts (name, started_at, ended_at) VALUES (?, ?, ?)', d.name, d.startedAt, endedAt))
       .lastInsertRowId;
     let group = 0;
     for (const [bi, b] of d.blocks.entries()) {
@@ -124,8 +139,12 @@ export async function saveWorkout(db: SQLiteDatabase, d: Draft) {
           id, b.ex.id, idx++, Number(s.weight), Number(s.reps), s.warmup ? 1 : 0, superset);
       }
     }
+    const queued = await db.runAsync(`INSERT INTO kv (k, v)
+      SELECT ?, json_array(?) WHERE EXISTS (SELECT 1 FROM kv WHERE k = ? AND v = '1')
+      ON CONFLICT(k) DO UPDATE SET v = json_insert(COALESCE(kv.v, '[]'), '$[#]', ?)`, HEVY_PUSH_QUEUE, id, HEVY_PUSH_ENABLED, id);
+    hevyQueued = queued.changes > 0;
   });
-  return id;
+  return { hevyQueued };
 }
 
 export type WorkoutRow = { id: number; name: string; started_at: number; ended_at: number; sets: number; volume: number };
@@ -181,8 +200,22 @@ export const getDraft = async (db: SQLiteDatabase) => {
   const row = await db.getFirstAsync<{ v: string }>("SELECT v FROM kv WHERE k = 'draft'");
   return row ? (JSON.parse(row.v) as Draft) : null;
 };
-export const setDraft = (db: SQLiteDatabase, d: Draft | null) =>
-  d ? db.runAsync("REPLACE INTO kv (k, v) VALUES ('draft', ?)", JSON.stringify(d)) : db.runAsync("DELETE FROM kv WHERE k = 'draft'");
+export async function startDraft(db: SQLiteDatabase, d: Draft): Promise<boolean> {
+  const value = JSON.stringify(d);
+  const result = await serializeDbWrite(db, () => db.runAsync("INSERT OR IGNORE INTO kv (k, v) VALUES ('draft', ?)", value));
+  return result.changes > 0;
+}
+const matchingDraft = "k = 'draft' AND json_extract(v, '$.startedAt') = ?";
+const deleteMatchingDraft = (db: SQLiteDatabase, startedAt: number) =>
+  db.runAsync(`DELETE FROM kv WHERE ${matchingDraft}`, startedAt);
+
+export function updateDraft(db: SQLiteDatabase, d: Draft) {
+  const value = JSON.stringify(d);
+  return serializeDbWrite(db, () => db.runAsync(`UPDATE kv SET v = ? WHERE ${matchingDraft}`, value, d.startedAt));
+}
+
+export const discardDraft = (db: SQLiteDatabase, startedAt: number) =>
+  serializeDbWrite(db, () => deleteMatchingDraft(db, startedAt));
 
 // Routines (e.g. Push / Pull / Legs). Name is stored for display; id is what links to history.
 export type RoutineItem = { id: string; name: string; sets: number; linked?: boolean };
@@ -213,12 +246,9 @@ export async function routineBlocks(db: SQLiteDatabase, r: Routine) {
 // Imported exercise names that aren't in the library become custom exercises ("Bench Press (Barbell)" -> equipment barbell).
 export async function importWorkouts(db: SQLiteDatabase, ws: import('./csv').ImportedWorkout[]) {
   const res = { workouts: 0, sets: 0, skipped: 0, newExercises: 0 };
-  const byName = new Map((await getExercises(db)).map(e => [e.name.toLowerCase(), e.id]));
-  const seen = new Set((await db.getAllAsync<{ started_at: number }>('SELECT started_at FROM workouts')).map(r => r.started_at));
   // Hundreds of workouts are 10k+ set rows: prepared statements + 150-row multi-inserts (900 params, under SQLite's 999).
   const BATCH = 150, COLS = 6;
   const insW = await db.prepareAsync('INSERT INTO workouts (name, started_at, ended_at, hevy_id) VALUES (?, ?, ?, ?)');
-  const def = await getProgDefaults(db);
   const insE = await db.prepareAsync('INSERT OR IGNORE INTO exercises (id, name, muscle, equipment, custom, rep_min, rep_max, increment) VALUES (?, ?, ?, ?, 1, ?, ?, ?)');
   const insS = await db.prepareAsync(`INSERT INTO sets (workout_id, exercise_id, idx, weight, reps, warmup) VALUES ${Array(BATCH).fill('(?, ?, ?, ?, ?, ?)').join(', ')}`);
   let buf: (string | number)[] = [];
@@ -230,7 +260,10 @@ export async function importWorkouts(db: SQLiteDatabase, ws: import('./csv').Imp
     if (all) buf = [];
   };
   try {
-    await db.withTransactionAsync(async () => {
+    await withDbTransaction(db, async () => {
+      const byName = new Map((await getExercises(db)).map(e => [e.name.toLowerCase(), e.id]));
+      const seen = new Set((await db.getAllAsync<{ started_at: number }>('SELECT started_at FROM workouts')).map(r => r.started_at));
+      const def = await getProgDefaults(db);
       for (const w of ws) {
         if (w.hevyId) {
           // Synced from Hevy: replace the old copy (same Hevy id, or the CSV-imported one with the same start time).
@@ -271,14 +304,14 @@ const removeWorkouts = async (db: SQLiteDatabase, where: string, params: (string
 };
 
 export async function deleteHevyWorkouts(db: SQLiteDatabase, hevyIds: string[]) {
-  await db.withTransactionAsync(async () => {
+  await withDbTransaction(db, async () => {
     for (const id of hevyIds) await removeWorkouts(db, 'hevy_id = ?', [id]);
   });
 }
 
 export const getKv = async (db: SQLiteDatabase, k: string) => (await db.getFirstAsync<{ v: string }>('SELECT v FROM kv WHERE k = ?', k))?.v ?? null;
 export const setKv = (db: SQLiteDatabase, k: string, v: string | null) =>
-  v === null ? db.runAsync('DELETE FROM kv WHERE k = ?', k) : db.runAsync('REPLACE INTO kv (k, v) VALUES (?, ?)', k, v);
+  serializeDbWrite(db, () => v === null ? db.runAsync('DELETE FROM kv WHERE k = ?', k) : db.runAsync('REPLACE INTO kv (k, v) VALUES (?, ?)', k, v));
 
 // Deload suggestions (on unless turned off in Progression settings).
 export const deloadOn = async (db: SQLiteDatabase) => (await getKv(db, 'deload_off')) !== '1';
@@ -299,7 +332,7 @@ export type BodyweightRow = { at: number; kg: number };
 export const listBodyweight = (db: SQLiteDatabase) => db.getAllAsync<BodyweightRow>('SELECT * FROM bodyweight ORDER BY at');
 export async function logBodyweight(db: SQLiteDatabase, kg: number) {
   const today = new Date().setHours(0, 0, 0, 0);
-  await db.withTransactionAsync(async () => {
+  await withDbTransaction(db, async () => {
     await db.runAsync('DELETE FROM bodyweight WHERE at >= ?', today);
     await db.runAsync('INSERT INTO bodyweight (at, kg) VALUES (?, ?)', Date.now(), kg);
   });

@@ -77,21 +77,27 @@ export function RestTimer({ endAt, setEndAt }: { endAt: number | null; setEndAt:
   if (!endAt || left <= 0) return null;
   const mm = Math.floor(left / 60), ss = String(left % 60).padStart(2, '0');
   return (
-    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, backgroundColor: t.primary, borderRadius: 26, padding: 10, paddingHorizontal: 14 }}>
+    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, backgroundColor: t.card,
+      borderRadius: 22, borderWidth: 1, borderColor: t.line, padding: 10 }}>
       <Shiba size={40} mood="sleepy" />
       <View style={{ flex: 1 }}>
-        <Txt weight="bold" size={12} color="#fff">Resting…</Txt>
-        <Txt weight="black" size={24} color="#fff">{mm}:{ss}</Txt>
+        <Txt weight="bold" size={12} color={t.sub}>Rest timer</Txt>
+        <Txt weight="black" size={24} style={{ fontVariant: ['tabular-nums'] }}>{mm}:{ss}</Txt>
       </View>
-      <Chip title="−15" onPress={() => setEndAt(endAt - 15000)} />
-      <Chip title="+15" onPress={() => setEndAt(endAt + 15000)} />
-      <Chip title="Skip" onPress={() => setEndAt(null)} />
+      <Chip title="−15" label="Remove 15 seconds" onPress={() => setEndAt(endAt - 15000)} />
+      <Chip title="+15" label="Add 15 seconds" onPress={() => setEndAt(endAt + 15000)} />
+      <Chip title="Skip" label="Skip rest" onPress={() => setEndAt(null)} />
     </View>
   );
 }
 
-const Chip = ({ title, onPress }: { title: string; onPress: () => void }) => (
-  <Pressable accessibilityRole="button" onPress={onPress} style={{ backgroundColor: 'rgba(255,255,255,0.25)', borderRadius: 999, paddingVertical: 8, paddingHorizontal: 12 }}>
-    <Txt weight="black" size={13} color="#fff">{title}</Txt>
-  </Pressable>
-);
+function Chip({ title, label, onPress }: { title: string; label: string; onPress: () => void }) {
+  const t = useTheme();
+  return (
+    <Pressable accessibilityRole="button" accessibilityLabel={label} onPress={onPress}
+      style={({ pressed }) => ({ minHeight: 44, minWidth: 44, justifyContent: 'center', alignItems: 'center',
+        backgroundColor: pressed ? t.line : t.input, borderRadius: 14, paddingHorizontal: 8 })}>
+      <Txt weight="black" size={13}>{title}</Txt>
+    </Pressable>
+  );
+}

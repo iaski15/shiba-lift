@@ -1,4 +1,5 @@
 import type { SQLiteDatabase } from 'expo-sqlite';
+import { withDbTransaction } from './db';
 
 // Whole-database backup as JSON: every row of every table. The in-progress workout (kv 'draft') stays out.
 const TABLES = ['exercises', 'workouts', 'sets', 'routines', 'bodyweight', 'kv'] as const;
@@ -23,7 +24,7 @@ export function parseBackup(text: string, schema: number): Backup {
 // Replaces everything (except the in-progress workout) in one transaction: a bad file leaves the old data untouched.
 // Only columns that exist in this app's tables are written; columns an older backup lacks get their defaults.
 export async function restoreAll(db: SQLiteDatabase, b: Backup) {
-  await db.withTransactionAsync(async () => {
+  await withDbTransaction(db, async () => {
     for (const t of TABLES) {
       await db.runAsync(t === 'kv' ? "DELETE FROM kv WHERE k != 'draft'" : `DELETE FROM ${t}`);
       const rows = (b.tables[t] ?? []).filter(r => t !== 'kv' || r.k !== 'draft');

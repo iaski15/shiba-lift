@@ -4,25 +4,32 @@ import { useEffect, useState } from 'react';
 import { Alert, Switch, View } from 'react-native';
 import { getKv, setKv } from '../lib/db';
 import { hevyGet, syncHevy, type HevyUser } from '../lib/hevy';
-import { enqueuePush, pushEnabled, pushPending, setPushEnabled } from '../lib/hevyPush';
+import { pushEnabled, pushPending, setPushEnabled } from '../lib/hevyPush';
 import { Btn, Card, Input, Txt, useTheme } from './ui';
 
 const KEY = 'hevy_api_key';
 const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? '' : 's'}`;
 
-// One sync at a time (launch auto-sync, the button and finishing a workout share it).
+// Push-only jobs and full syncs run in order, so they never post the same queued workout concurrently.
+let hevyTail = Promise.resolve();
+function scheduleHevy<T>(job: () => Promise<T>): Promise<T> {
+  const result = hevyTail.then(job);
+  hevyTail = result.then(() => {}, () => {});
+  return result;
+}
+
 // Order matters: post queued workouts first, so the pull that follows sees them as already linked (no duplicates).
 type SyncResult = Awaited<ReturnType<typeof syncHevy>> & { posted: number; pushError?: string };
 let running: Promise<SyncResult> | null = null;
 const sync = (db: SQLiteDatabase, key: string, onProgress?: (m: string) => void) =>
-  (running ??= (async () => {
+  (running ??= scheduleHevy(async () => {
     let posted = 0, pushError: string | undefined;
     try { posted = (await pushPending(db, key, onProgress)).posted; } catch (e) {
       posted = (e as { posted?: number }).posted ?? 0;
       pushError = e instanceof Error ? e.message : String(e);
     }
     return { ...(await syncHevy(db, key, onProgress)), posted, pushError };
-  })().finally(() => { running = null; }));
+  }).finally(() => { running = null; }));
 
 // Called once on app launch: post anything waiting, then quietly pull anything new from Hevy.
 export async function autoSyncHevy(db: SQLiteDatabase) {
@@ -30,17 +37,10 @@ export async function autoSyncHevy(db: SQLiteDatabase) {
   if (key) await sync(db, key).catch(() => {}); // offline / key revoked: the Me tab shows errors when synced by hand
 }
 
-// After finishing a workout: queue it for Hevy (if posting is on) and try right away.
-export async function postWorkoutToHevy(db: SQLiteDatabase, workoutId: number): Promise<'posted' | 'queued' | 'off'> {
+// A finish already queued its workout in SQLite. Give it its own push after any current sync.
+export async function uploadQueuedHevy(db: SQLiteDatabase): Promise<void> {
   const key = await SecureStore.getItemAsync(KEY);
-  if (!key || !(await pushEnabled(db))) return 'off';
-  await enqueuePush(db, workoutId);
-  try {
-    const r = await sync(db, key);
-    return r.pushError ? 'queued' : 'posted';
-  } catch {
-    return 'queued';
-  }
+  if (key) await scheduleHevy(() => pushPending(db, key));
 }
 
 async function loadState(db: SQLiteDatabase) {

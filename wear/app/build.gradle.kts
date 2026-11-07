@@ -12,8 +12,8 @@ android {
         applicationId = "com.shibalift.app"
         minSdk = 30 // Wear OS 3+ (Galaxy Watch 4 and newer)
         targetSdk = 36
-        versionCode = 4
-        versionName = "1.3.0"
+        versionCode = 5
+        versionName = "1.3.1"
     }
     signingConfigs {
         create("phone") {

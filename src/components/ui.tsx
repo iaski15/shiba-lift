@@ -1,7 +1,8 @@
 import { Pressable, Text, TextInput, View, useColorScheme, type TextInputProps, type TextProps, type ViewProps } from 'react-native';
+import { Icon, type IconName } from './Icon';
 
 const light = {
-  bg: '#FFF4E6', card: '#FFFFFF', text: '#2B2B2B', sub: '#8A7B6B', line: '#F0E2CF',
+  bg: '#FFF4E6', card: '#FFFFFF', text: '#2B2B2B', sub: '#756453', line: '#F0E2CF',
   primary: '#E8A35A', primaryDark: '#C97F35', cream: '#FFF4E6', good: '#6BBF59', danger: '#E06B5A', input: '#FFF9F1', superset: '#8E7CC3',
 };
 const dark: typeof light = {
@@ -19,22 +20,35 @@ export function Txt({ size = 15, weight = 'reg', color, style, ...p }: TxtProps)
   return <Text {...p} style={[{ fontFamily: font[weight], fontSize: size, color: color ?? t.text }, style]} />;
 }
 
-type BtnProps = { title: string; onPress: () => void; variant?: 'primary' | 'ghost' | 'danger'; small?: boolean; disabled?: boolean };
-export function Btn({ title, onPress, variant = 'primary', small, disabled }: BtnProps) {
+type BtnProps = {
+  title: string;
+  onPress: () => void;
+  variant?: 'primary' | 'ghost' | 'danger';
+  small?: boolean;
+  disabled?: boolean;
+  busy?: boolean;
+  icon?: IconName;
+  accessibilityLabel?: string;
+};
+export function Btn({ title, onPress, variant = 'primary', small, disabled, busy, icon, accessibilityLabel }: BtnProps) {
   const t = useTheme();
   const bg = variant === 'primary' ? t.primary : variant === 'danger' ? t.danger : 'transparent';
-  const fg = variant === 'ghost' ? t.primaryDark : '#fff';
+  const fg = variant === 'ghost' ? t.text : '#2B2118';
   return (
     <Pressable
       accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel}
+      accessibilityState={{ busy, disabled }}
       onPress={onPress}
       disabled={disabled}
       style={({ pressed }) => ({
         backgroundColor: bg, opacity: disabled ? 0.5 : pressed ? 0.8 : 1, transform: [{ scale: pressed ? 0.97 : 1 }],
         paddingVertical: small ? 8 : 14, paddingHorizontal: small ? 14 : 20, borderRadius: 999, alignItems: 'center', justifyContent: 'center',
         borderWidth: variant === 'ghost' ? 2 : 0, borderColor: t.primary,
+        flexDirection: 'row', gap: 6,
       })}>
-      <Txt weight="black" size={small ? 13 : 16} color={fg}>{title}</Txt>
+      {icon && <Icon name={icon} color={fg} size={small ? 16 : 20} />}
+      <Txt weight="black" size={small ? 13 : 16} color={fg} style={{ flexShrink: 1, textAlign: 'center' }}>{title}</Txt>
     </Pressable>
   );
 }

@@ -1,7 +1,7 @@
 // Shiba Lift -> Hevy: finished workouts are posted to the user's Hevy account (so Hevy friends see them).
 // Each local exercise is mapped once to a Hevy exercise template (matched by name, else created as a custom one).
 import type { SQLiteDatabase } from 'expo-sqlite';
-import { getKv, setKv } from './db';
+import { getKv, HEVY_PUSH_ENABLED, HEVY_PUSH_QUEUE, serializeDbWrite, setKv, withDbTransaction } from './db';
 import { hevyReq } from './hevy';
 
 export type Template = { id: string; title: string };
@@ -62,14 +62,9 @@ export function buildHevyWorkout(w: { name: string; started_at: number; ended_at
 }
 
 // ---- queue: finished workouts waiting to be posted (survives being offline / app restarts) ----
-const QUEUE = 'hevy_push_queue';
-export const pushEnabled = async (db: SQLiteDatabase) => (await getKv(db, 'hevy_push')) === '1';
-export const setPushEnabled = (db: SQLiteDatabase, on: boolean) => setKv(db, 'hevy_push', on ? '1' : null);
-const readQueue = async (db: SQLiteDatabase): Promise<number[]> => JSON.parse((await getKv(db, QUEUE)) ?? '[]');
-export async function enqueuePush(db: SQLiteDatabase, workoutId: number) {
-  const q = await readQueue(db);
-  if (!q.includes(workoutId)) await setKv(db, QUEUE, JSON.stringify([...q, workoutId]));
-}
+export const pushEnabled = async (db: SQLiteDatabase) => (await getKv(db, HEVY_PUSH_ENABLED)) === '1';
+export const setPushEnabled = (db: SQLiteDatabase, on: boolean) => setKv(db, HEVY_PUSH_ENABLED, on ? '1' : null);
+const readQueue = async (db: SQLiteDatabase): Promise<number[]> => JSON.parse((await getKv(db, HEVY_PUSH_QUEUE)) ?? '[]');
 
 async function allTemplates(key: string): Promise<Template[]> {
   const out: Template[] = [];
@@ -90,6 +85,7 @@ export async function pushPending(db: SQLiteDatabase, key: string, onProgress?: 
     for (const id of queue) {
       const w = await db.getFirstAsync<{ name: string; started_at: number; ended_at: number; hevy_id: string | null }>(
         'SELECT name, started_at, ended_at, hevy_id FROM workouts WHERE id = ?', id);
+      let hevyId: string | undefined;
       if (w && !w.hevy_id) {
         onProgress?.(`Posting to Hevy… ${posted + 1}/${queue.length}`);
         const rows = await db.getAllAsync<PushRow>(`SELECT s.exercise_id, e.name, e.muscle, e.equipment, e.hevy_template,
@@ -107,20 +103,23 @@ export async function pushPending(db: SQLiteDatabase, key: string, onProgress?: 
             (templates ??= []).push({ id: t, title: r.name });
           }
           tpl.set(r.exercise_id, t);
-          await db.runAsync('UPDATE exercises SET hevy_template = ? WHERE id = ?', t, r.exercise_id);
+          await serializeDbWrite(db, () => db.runAsync('UPDATE exercises SET hevy_template = ? WHERE id = ?', t, r.exercise_id));
         }
         const res = await hevyReq<{ workout?: { id: string }[] | { id: string }; id?: string }>('POST', '/workouts', key,
           buildHevyWorkout(w, rows, ex => tpl.get(ex)!));
-        const hevyId = Array.isArray(res.workout) ? res.workout[0]?.id : res.workout?.id ?? res.id;
-        // Linking it means the next sync sees this as the same workout instead of importing a duplicate.
-        if (hevyId) await db.runAsync('UPDATE workouts SET hevy_id = ? WHERE id = ?', hevyId, id);
+        hevyId = Array.isArray(res.workout) ? res.workout[0]?.id : res.workout?.id ?? res.id;
         posted++;
       }
-      await setKv(db, QUEUE, JSON.stringify((await readQueue(db)).filter(x => x !== id)));
+      await withDbTransaction(db, async () => {
+        // Link before acknowledging the post so the next pull recognizes the workout.
+        if (hevyId) await db.runAsync('UPDATE workouts SET hevy_id = ? WHERE id = ?', hevyId, id);
+        await db.runAsync(`UPDATE kv SET v = (SELECT json_group_array(value) FROM json_each(kv.v) WHERE value <> ?) WHERE k = ?`,
+          id, HEVY_PUSH_QUEUE);
+      });
     }
   } catch (e) {
     // A stale cached template (e.g. deleted in Hevy) makes the post fail: forget mappings so the retry re-matches.
-    if (e instanceof Error && /\b400\b/.test(e.message)) await db.runAsync('UPDATE exercises SET hevy_template = NULL');
+    if (e instanceof Error && /\b400\b/.test(e.message)) await serializeDbWrite(db, () => db.runAsync('UPDATE exercises SET hevy_template = NULL'));
     throw Object.assign(e instanceof Error ? e : new Error(String(e)), { posted });
   }
   return { posted, waiting: (await readQueue(db)).length };

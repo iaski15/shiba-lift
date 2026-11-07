@@ -2,7 +2,7 @@ import { router } from 'expo-router';
 import { useSQLiteContext, type SQLiteDatabase } from 'expo-sqlite';
 import { useEffect, useRef } from 'react';
 import ShibaWear from '../../modules/shiba-wear';
-import { getDraft, getKv, getRoutine, listRoutines, newDraft, routineBlocks, setDraft, setKv } from '../lib/db';
+import { getDraft, getKv, getRoutine, listRoutines, newDraft, routineBlocks, setKv, startDraft } from '../lib/db';
 import { newActions, watchState, type WatchAction } from '../lib/watch';
 
 let ack = 0; // id of the last watch tap handled (persisted as kv watch_ack)
@@ -29,10 +29,20 @@ export function WatchActions({ onAction }: { onAction: (a: WatchAction) => unkno
   const latest = useRef(onAction);
   useEffect(() => { latest.current = onAction; });
   useEffect(() => {
-    activeHandler = a => latest.current(a);
+    let mounted = true;
+    let tail = Promise.resolve();
+    const run = (a: WatchAction) => {
+      const action = tail.then(() => mounted ? latest.current(a) : undefined);
+      tail = action.then(() => {}, () => {});
+      return action;
+    };
+    activeHandler = run;
     opening = false;
-    for (const a of pending.splice(0)) activeHandler(a);
-    return () => { activeHandler = null; };
+    for (const a of pending.splice(0)) void run(a).catch(() => {});
+    return () => {
+      mounted = false;
+      if (activeHandler === run) activeHandler = null;
+    };
   }, []);
   return null;
 }
@@ -43,7 +53,8 @@ async function handle(db: SQLiteDatabase, a: WatchAction) {
   if (a.type === 'start') {
     if (d) return; // a workout is already going: the watch gets it with the next publish
     const r = a.routineId ? await getRoutine(db, a.routineId) : null;
-    await setDraft(db, newDraft(r?.name ?? 'Workout', r ? await routineBlocks(db, r) : [], r?.id ?? undefined));
+    const draft = newDraft(r?.name ?? 'Workout', r ? await routineBlocks(db, r) : [], r?.id ?? undefined);
+    if (!(await startDraft(db, draft))) return;
   } else {
     if (!d) return;
     pending.push(a);
