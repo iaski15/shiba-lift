@@ -31,6 +31,7 @@ export default function Root() {
         <Stack.Screen name="summary" options={{ title: 'Workout complete', headerBackVisible: false }} />
         <Stack.Screen name="routine" options={{ title: 'Routine' }} />
         <Stack.Screen name="settings" options={{ title: 'Progression' }} />
+        <Stack.Screen name="injections" options={{ title: 'Injection tracker' }} />
         <Stack.Screen name="exercise" options={{ title: 'Exercise' }} />
       </Stack>
     </SQLiteProvider>

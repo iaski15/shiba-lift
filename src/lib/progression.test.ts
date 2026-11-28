@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { suggest, isPR, e1rm, parseRange, overload, sessionKey, stalled, deloadWeight, plates } from './progression';
+import { suggest, isPR, e1rm, parseRange, overload, sessionKey, stalled, parseDeloadWorkouts, deloadWeight, plates } from './progression';
 
 const r = { rep_min: 8, rep_max: 12, increment: 2.5 };
 
@@ -39,6 +39,7 @@ assert.deepEqual(parseRange({ rep_min: '6', rep_max: '10', increment: '1,25' }),
 assert.deepEqual(parseRange({ rep_min: '5', rep_max: '5', increment: '5' }), { rep_min: 5, rep_max: 5, increment: 5 }); // straight sets
 assert.equal(typeof parseRange({ rep_min: '12', rep_max: '8', increment: '2.5' }), 'string');
 assert.equal(typeof parseRange({ rep_min: '8', rep_max: '12', increment: '0' }), 'string');
+assert.equal(typeof parseRange({ rep_min: '8', rep_max: '12', increment: '0.001' }), 'string'); // rounds to zero
 assert.equal(typeof parseRange({ rep_min: '8.5', rep_max: '12', increment: '2.5' }), 'string');
 assert.equal(typeof parseRange({ rep_min: '', rep_max: '12', increment: '2.5' }), 'string');
 // a custom setting drives the suggestion: 5x5, +5 kg
@@ -61,12 +62,17 @@ assert.deepEqual({ current: o.current, best: o.best }, { current: 2, best: 2 });
 assert.ok(o.up.has(sessionKey({ workout_id: 2, exercise_id: 'bench' })) && !o.up.has('2:squat') && o.up.has('6:squat'));
 assert.deepEqual({ ...overload([]), up: 0, byWorkout: 0 }, { up: 0, byWorkout: 0, current: 0, best: 0 });
 
-// deload: 3 sessions stuck at 100 kg -> stalled; 10% off, rounded to the increment, warm-up untouched
-assert.ok(stalled([ses(1, 'b', 100, 24), ses(2, 'b', 100, 22), ses(3, 'b', 100, 24)]));
-assert.ok(!stalled([ses(1, 'b', 100, 24), ses(2, 'b', 100, 22), ses(3, 'b', 100, 25)])); // more reps = progress
-assert.ok(!stalled([ses(1, 'b', 100, 24), ses(2, 'b', 100, 22), ses(3, 'b', 90, 24)])); // already deloaded
-assert.ok(!stalled([ses(1, 'b', 100, 24), ses(2, 'b', 100, 22)]));
-assert.ok(!stalled([ses(1, 'b', 0, 20), ses(2, 'b', 0, 20), ses(3, 'b', 0, 20)])); // bodyweight
+// A deload requires the selected number of repeats after the baseline workout.
+assert.ok(stalled([100, 100], 1));
+assert.ok(!stalled([100], 1));
+assert.ok(stalled([100, 100, 100, 100], 3));
+assert.ok(!stalled([100, 100, 100, 100], 4));
+assert.ok(stalled([100, 100, 100, 100, 100, 95], 4));
+assert.ok(!stalled([105, 100, 100, 100], 3)); // heavier weight resets the count
+assert.ok(!stalled([90, 100, 100, 100], 3)); // a completed deload starts a new baseline
+assert.ok(!stalled([0, 0, 0, 0], 3)); // bodyweight
+assert.equal(parseDeloadWorkouts(' 4 '), 4);
+for (const text of ['', '0', '-1', '1.5', '2e2', 'Infinity']) assert.equal(parseDeloadWorkouts(text), null);
 assert.deepEqual(suggest([{ weight: 40, reps: 8 }, { weight: 100, reps: 9 }], r, true), [{ weight: 40, reps: 8 }, { weight: 90, reps: 9 }]);
 assert.equal(deloadWeight(62.5, 2.5), 57.5);
 assert.equal(deloadWeight(10, 2.5), 7.5); // always at least one increment lighter

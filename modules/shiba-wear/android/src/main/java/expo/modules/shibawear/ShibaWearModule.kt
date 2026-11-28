@@ -33,6 +33,7 @@ class ShibaWearModule : Module() {
 
     OnStartObserving("onAction") {
       data.addListener(listener, Uri.parse("wear://*$ACTIONS"), DataClient.FILTER_PREFIX)
+        .addOnSuccessListener { sendEvent("onAction", Bundle()) } // catch arrivals during listener setup
     }
     OnStopObserving("onAction") {
       data.removeListener(listener)
@@ -59,8 +60,11 @@ class ShibaWearModule : Module() {
     AsyncFunction("pendingActions") { promise: Promise ->
       data.getDataItems(Uri.parse("wear://*$ACTIONS"), DataClient.FILTER_PREFIX)
         .addOnSuccessListener { items ->
-          val out = items.mapNotNull { DataMapItem.fromDataItem(it).dataMap.getString("json") }
-          items.release()
+          val out = try {
+            items.mapNotNull { item -> runCatching { DataMapItem.fromDataItem(item).dataMap.getString("json") }.getOrNull() }
+          } finally {
+            items.release()
+          }
           promise.resolve(out)
         }
         .addOnFailureListener { promise.reject(CodedException(it.message ?: "read failed", it)) }

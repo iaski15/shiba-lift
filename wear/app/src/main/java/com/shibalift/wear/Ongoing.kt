@@ -45,7 +45,12 @@ const val ONGOING_ID = 1
 class StateListener : WearableListenerService() {
     override fun onDataChanged(events: DataEventBuffer) {
         events.lastOrNull { it.type == DataEvent.TYPE_CHANGED }?.let { e ->
-            DataMapItem.fromDataItem(e.dataItem).dataMap.getString("json")?.let { showOngoing(this, parseState(it).workout) }
+            DataMapItem.fromDataItem(e.dataItem).dataMap.getString("json")?.let {
+                runCatching { parseState(it) }.getOrNull()?.let { state ->
+                    WatchOutbox.acknowledge(this, state.ack)
+                    showOngoing(this, state.workout)
+                }
+            }
         }
     }
 }

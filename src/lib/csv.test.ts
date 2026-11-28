@@ -31,6 +31,15 @@ assert.deepEqual(ws[1].sets, [
 const lbs = parseHevy('title,start_time,exercise_title,weight_lbs,reps\nA,"01 Aug 2024, 07:30",Curl,100,10');
 assert.equal(lbs[0].sets[0].weight, 45.36);
 
+const invalidNumbers = parseHevy([
+  'title,start_time,exercise_title,weight_kg,reps',
+  'A,"01 Aug 2024, 07:30",Curl,Infinity,10',
+  'A,"01 Aug 2024, 07:30",Curl,100,Infinity',
+  'A,"01 Aug 2024, 07:30",Curl,1e308,10',
+  'A,"01 Aug 2024, 07:30",Assisted Pull Up,-20,10',
+].join('\n'));
+assert.deepEqual(invalidNumbers[0].sets, [{ exercise: 'Assisted Pull Up', weight: -20, reps: 10 }]);
+
 assert.throws(() => parseHevy('Date,Workout Name,Exercise Name\n1,2,3'), /Hevy/);
 
 console.log('csv ok 🐕');

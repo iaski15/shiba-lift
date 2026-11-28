@@ -58,8 +58,8 @@ export function parseHevy(text: string): ImportedWorkout[] {
     const start = parseHevyDate(r[col.start_time] ?? '');
     const exercise = (r[col.exercise_title] ?? '').trim();
     const reps = Math.round(Number(r[col.reps]));
-    if (!Number.isFinite(start) || !exercise || !(reps > 0)) continue; // cardio / timed holds have no reps
     const weight = Math.round((Number(r[wCol]) || 0) * toKg * 100) / 100;
+    if (!Number.isFinite(start) || !exercise || !Number.isFinite(reps) || reps <= 0 || !Number.isFinite(weight)) continue;
     const name = (r[col.title] ?? '').trim() || 'Workout';
     const key = `${name}|${start}`;
     let w = byKey.get(key);

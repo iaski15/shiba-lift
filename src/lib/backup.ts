@@ -1,14 +1,20 @@
 import type { SQLiteDatabase } from 'expo-sqlite';
 import { withDbTransaction } from './db';
 
-// Whole-database backup as JSON: every row of every table. The in-progress workout (kv 'draft') stays out.
+// Workout backup as JSON. Injection logs, the in-progress workout, and the watch's sync state stay on the device.
 const TABLES = ['exercises', 'workouts', 'sets', 'routines', 'bodyweight', 'kv'] as const;
+const LOCAL_KEYS = ['draft', 'watch_ack'];
+const EXCLUDE_LOCAL_KEYS = ` WHERE k NOT IN (${LOCAL_KEYS.map(() => '?').join(', ')})`;
 type Row = Record<string, string | number | null>;
 export type Backup = { app: 'shiba-lift'; schema: number; exportedAt: number; tables: Record<string, Row[]> };
 
 export async function exportAll(db: SQLiteDatabase, schema: number): Promise<Backup> {
   const tables: Record<string, Row[]> = {};
-  for (const t of TABLES) tables[t] = await db.getAllAsync<Row>(`SELECT * FROM ${t}${t === 'kv' ? " WHERE k != 'draft'" : ''}`);
+  for (const t of TABLES) {
+    tables[t] = t === 'kv'
+      ? await db.getAllAsync<Row>(`SELECT * FROM kv${EXCLUDE_LOCAL_KEYS}`, LOCAL_KEYS)
+      : await db.getAllAsync<Row>(`SELECT * FROM ${t}`);
+  }
   return { app: 'shiba-lift', schema, exportedAt: Date.now(), tables };
 }
 
@@ -21,13 +27,14 @@ export function parseBackup(text: string, schema: number): Backup {
   return b;
 }
 
-// Replaces everything (except the in-progress workout) in one transaction: a bad file leaves the old data untouched.
+// Replaces the backed-up data in one transaction: a bad file leaves the old data untouched.
 // Only columns that exist in this app's tables are written; columns an older backup lacks get their defaults.
 export async function restoreAll(db: SQLiteDatabase, b: Backup) {
   await withDbTransaction(db, async () => {
     for (const t of TABLES) {
-      await db.runAsync(t === 'kv' ? "DELETE FROM kv WHERE k != 'draft'" : `DELETE FROM ${t}`);
-      const rows = (b.tables[t] ?? []).filter(r => t !== 'kv' || r.k !== 'draft');
+      if (t === 'kv') await db.runAsync(`DELETE FROM kv${EXCLUDE_LOCAL_KEYS}`, LOCAL_KEYS);
+      else await db.runAsync(`DELETE FROM ${t}`);
+      const rows = (b.tables[t] ?? []).filter(r => t !== 'kv' || typeof r.k !== 'string' || !LOCAL_KEYS.includes(r.k));
       if (!rows.length) continue;
       const known = new Set((await db.getAllAsync<{ name: string }>(`PRAGMA table_info(${t})`)).map(c => c.name));
       const cols = Object.keys(rows[0]).filter(c => known.has(c));

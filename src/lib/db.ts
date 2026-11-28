@@ -1,5 +1,5 @@
-import type { SQLiteDatabase } from 'expo-sqlite';
-import { DEFAULT_RANGE, e1rm, stalled, suggest, type Range, type S, type Session } from './progression';
+import type { SQLiteDatabase, SQLiteRunResult } from 'expo-sqlite';
+import { DEFAULT_DELOAD_WORKOUTS, DEFAULT_RANGE, e1rm, parseDeloadWorkouts, stalled, suggest, type Range, type S, type Session } from './progression';
 import { inGroup } from './superset';
 
 export type Exercise = {
@@ -15,14 +15,14 @@ export type Exercise = {
 export type DraftSet = { weight: string; reps: string; done: boolean; warmup?: boolean };
 // linked = superset with the next block (rest only starts after the last exercise of the superset).
 // prev/sugg/sets line up by index; a warm-up's suggestion is just last time's warm-up. deload = lift has stalled (see progression).
-export type Block = { ex: Exercise; prev: PrevSet[]; sugg: S[]; sets: DraftSet[]; linked?: boolean; deload?: boolean };
+export type Block = { ex: Exercise; prev: PrevSet[]; sugg: S[]; sets: DraftSet[]; linked?: boolean; deload?: boolean; deloadWorkouts?: number };
 export type PrevSet = S & { warmup: number };
 export type Draft = { name: string; startedAt: number; blocks: Block[]; prs?: number; routineId?: number; restEnd?: number };
 export const newDraft = (name: string, blocks: Block[], routineId?: number): Draft => ({ name, startedAt: Date.now(), blocks, routineId });
 // Typed weight/reps text -> number (empty = not typed, so the suggestion applies).
 export const num = (s: string) => (s.trim() === '' ? undefined : Number(s.replace(',', '.')));
 
-export const SCHEMA = 6;
+export const SCHEMA = 7;
 export const HEVY_PUSH_ENABLED = 'hevy_push';
 export const HEVY_PUSH_QUEUE = 'hevy_push_queue';
 
@@ -36,6 +36,37 @@ export function serializeDbWrite<T>(db: SQLiteDatabase, write: () => Promise<T>)
 
 export const withDbTransaction = (db: SQLiteDatabase, write: () => Promise<void>) =>
   serializeDbWrite(db, () => db.withTransactionAsync(write));
+
+async function readWatchAck(db: SQLiteDatabase) {
+  const id = Number(await getKv(db, 'watch_ack'));
+  return Number.isSafeInteger(id) && id > 0 ? id : 0;
+}
+
+export const getWatchAck = (db: SQLiteDatabase) => serializeDbWrite(db, () => readWatchAck(db));
+
+export const getWatchSnapshot = (db: SQLiteDatabase) => serializeDbWrite(db, async () => ({
+  draft: await getDraft(db), routines: await listRoutines(db), ack: await readWatchAck(db),
+}));
+
+function advanceWatchAck(db: SQLiteDatabase, id: number) {
+  if (!Number.isSafeInteger(id) || id <= 0) throw new Error('Invalid watch action ID.');
+  return db.runAsync(`INSERT INTO kv (k, v) VALUES ('watch_ack', ?)
+    ON CONFLICT(k) DO UPDATE SET v = excluded.v WHERE COALESCE(CAST(kv.v AS INTEGER), 0) < ?`, String(id), id);
+}
+
+export async function acknowledgeWatchAction(db: SQLiteDatabase, id: number) {
+  await serializeDbWrite(db, () => advanceWatchAck(db, id));
+}
+
+// Mutations from the watch and their acknowledgments commit together. A retransmission
+// of a committed action is a no-op, including relative edits such as adding rest time.
+async function withWatchAction<T>(db: SQLiteDatabase, id: number, write: () => Promise<T>) {
+  let result: T | undefined;
+  await withDbTransaction(db, async () => {
+    if ((await advanceWatchAck(db, id)).changes) result = await write();
+  });
+  return result;
+}
 
 export async function migrate(db: SQLiteDatabase) {
   const { user_version } = (await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version'))!;
@@ -60,6 +91,17 @@ export async function migrate(db: SQLiteDatabase) {
     await db.execAsync('ALTER TABLE exercises ADD COLUMN hevy_template TEXT; ALTER TABLE sets ADD COLUMN superset INTEGER;');
   }
   if (user_version < 6) await db.execAsync('CREATE TABLE bodyweight (at INTEGER PRIMARY KEY, kg REAL NOT NULL);');
+  if (user_version < 7) {
+    await db.execAsync(`
+      CREATE TABLE IF NOT EXISTS injections (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        compound TEXT NOT NULL,
+        date TEXT NOT NULL,
+        mg REAL NOT NULL CHECK (mg > 0),
+        ml REAL NOT NULL CHECK (ml > 0)
+      );
+    `);
+  }
   await db.execAsync(`PRAGMA user_version = ${SCHEMA}`);
 }
 
@@ -89,17 +131,21 @@ export const getExercises = (db: SQLiteDatabase) =>
   db.getAllAsync<Exercise>('SELECT * FROM exercises ORDER BY custom DESC, name');
 
 export const saveExercise = (db: SQLiteDatabase, e: Exercise) =>
-  db.runAsync(
-    'REPLACE INTO exercises (id, name, muscle, equipment, custom, rep_min, rep_max, increment) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+  serializeDbWrite(db, () => db.runAsync(
+    `INSERT INTO exercises (id, name, muscle, equipment, custom, rep_min, rep_max, increment)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET name = excluded.name, muscle = excluded.muscle,
+        equipment = excluded.equipment, custom = excluded.custom, rep_min = excluded.rep_min,
+        rep_max = excluded.rep_max, increment = excluded.increment`,
     e.id, e.name, e.muscle, e.equipment, e.custom, e.rep_min, e.rep_max, e.increment,
-  );
+  ));
 
 // Sets from the most recent workout (by date, so older imported workouts don't win) that had this exercise.
 export const lastSets = (db: SQLiteDatabase, exId: string) =>
   db.getAllAsync<PrevSet>(
     `SELECT weight, reps, warmup FROM sets WHERE exercise_id = ? AND workout_id = (
-      SELECT s.workout_id FROM sets s JOIN workouts w ON w.id = s.workout_id WHERE s.exercise_id = ? ORDER BY w.started_at DESC LIMIT 1
-    ) ORDER BY idx`,
+      SELECT s.workout_id FROM sets s JOIN workouts w ON w.id = s.workout_id WHERE s.exercise_id = ? ORDER BY w.started_at DESC, w.id DESC LIMIT 1
+    ) ORDER BY idx, id`,
     exId, exId,
   );
 
@@ -113,8 +159,21 @@ export async function makeBlock(db: SQLiteDatabase, ex: Exercise, sets?: number,
   const n = sets || work.length || 3;
   const empty = (warmup: boolean): DraftSet => ({ weight: '', reps: '', done: false, warmup });
   const prev = [...warm, ...work.slice(0, n)];
-  const deload = (await deloadOn(db)) && stalled(await overloadSessions(db, ex.id));
-  return { ex, linked, prev, deload, sugg: suggestFor(prev, ex, deload), sets: [...warm.map(() => empty(true)), ...Array.from({ length: n }, () => empty(false))] };
+  const { enabled, workouts } = await getDeloadSettings(db);
+  const deload = enabled && work.length > 0 && stalled(await recentWorkingWeights(db, ex.id, workouts + 1), workouts);
+  return {
+    ex, linked, prev, deload, deloadWorkouts: deload ? workouts : undefined,
+    sugg: suggestFor(prev, ex, deload),
+    sets: [...warm.map(() => empty(true)), ...Array.from({ length: n }, () => empty(false))],
+  };
+}
+
+async function recentWorkingWeights(db: SQLiteDatabase, exerciseId: string, limit: number) {
+  const rows = await db.getAllAsync<{ top: number }>(`
+    SELECT MAX(s.weight) AS top FROM sets s JOIN workouts w ON w.id = s.workout_id
+    WHERE s.exercise_id = ? AND s.warmup = 0
+    GROUP BY w.id ORDER BY w.started_at DESC, w.id DESC LIMIT ?`, exerciseId, limit);
+  return rows.map(row => row.top);
 }
 
 // Suggestions lined up with `prev`: warm-ups repeat as they were, working sets follow the exercise's progression rule.
@@ -122,11 +181,15 @@ export function suggestFor(prev: PrevSet[], ex: Range, deload?: boolean): S[] {
   return [...prev.filter(s => s.warmup), ...suggest(prev.filter(s => !s.warmup), ex, deload)];
 }
 
-export async function saveWorkout(db: SQLiteDatabase, d: Draft, endedAt: number) {
+export async function saveWorkout(db: SQLiteDatabase, d: Draft, endedAt: number, watchActionId?: number) {
   let hevyQueued = false;
-  await withDbTransaction(db, async () => {
+  let saved = false;
+  const write = async () => {
     const deleted = await deleteMatchingDraft(db, d.startedAt);
-    if (!deleted.changes) throw new Error('This workout draft is no longer active.');
+    if (!deleted.changes) {
+      if (watchActionId !== undefined) return;
+      throw new Error('This workout draft is no longer active.');
+    }
     const id = (await db.runAsync('INSERT INTO workouts (name, started_at, ended_at) VALUES (?, ?, ?)', d.name, d.startedAt, endedAt))
       .lastInsertRowId;
     let group = 0;
@@ -135,16 +198,23 @@ export async function saveWorkout(db: SQLiteDatabase, d: Draft, endedAt: number)
       const superset = inGroup(d.blocks, bi) ? group : null; // same number = same superset (used when posting to Hevy)
       let idx = 0;
       for (const s of b.sets.filter(s => s.done)) {
+        const weight = num(s.weight), reps = num(s.reps);
+        if (weight === undefined || !Number.isFinite(weight) || weight < 0 || reps === undefined || !Number.isInteger(reps) || reps <= 0) {
+          throw new Error(`Check the weight and reps on the logged sets for ${b.ex.name}.`);
+        }
         await db.runAsync('INSERT INTO sets (workout_id, exercise_id, idx, weight, reps, warmup, superset) VALUES (?, ?, ?, ?, ?, ?, ?)',
-          id, b.ex.id, idx++, Number(s.weight), Number(s.reps), s.warmup ? 1 : 0, superset);
+          id, b.ex.id, idx++, weight, reps, s.warmup ? 1 : 0, superset);
       }
     }
     const queued = await db.runAsync(`INSERT INTO kv (k, v)
       SELECT ?, json_array(?) WHERE EXISTS (SELECT 1 FROM kv WHERE k = ? AND v = '1')
       ON CONFLICT(k) DO UPDATE SET v = json_insert(COALESCE(kv.v, '[]'), '$[#]', ?)`, HEVY_PUSH_QUEUE, id, HEVY_PUSH_ENABLED, id);
     hevyQueued = queued.changes > 0;
-  });
-  return { hevyQueued };
+    saved = true;
+  };
+  if (watchActionId === undefined) await withDbTransaction(db, write);
+  else await withWatchAction(db, watchActionId, write);
+  return { hevyQueued, saved };
 }
 
 export type WorkoutRow = { id: number; name: string; started_at: number; ended_at: number; sets: number; volume: number };
@@ -200,18 +270,21 @@ export const getDraft = async (db: SQLiteDatabase) => {
   const row = await db.getFirstAsync<{ v: string }>("SELECT v FROM kv WHERE k = 'draft'");
   return row ? (JSON.parse(row.v) as Draft) : null;
 };
-export async function startDraft(db: SQLiteDatabase, d: Draft): Promise<boolean> {
+export async function startDraft(db: SQLiteDatabase, d: Draft, watchActionId?: number): Promise<boolean> {
   const value = JSON.stringify(d);
-  const result = await serializeDbWrite(db, () => db.runAsync("INSERT OR IGNORE INTO kv (k, v) VALUES ('draft', ?)", value));
-  return result.changes > 0;
+  const write = () => db.runAsync("INSERT OR IGNORE INTO kv (k, v) VALUES ('draft', ?)", value);
+  const result = watchActionId === undefined ? await serializeDbWrite(db, write) : await withWatchAction(db, watchActionId, write);
+  return (result?.changes ?? 0) > 0;
 }
 const matchingDraft = "k = 'draft' AND json_extract(v, '$.startedAt') = ?";
 const deleteMatchingDraft = (db: SQLiteDatabase, startedAt: number) =>
   db.runAsync(`DELETE FROM kv WHERE ${matchingDraft}`, startedAt);
 
-export function updateDraft(db: SQLiteDatabase, d: Draft) {
+export async function updateDraft(db: SQLiteDatabase, d: Draft, watchActionId?: number): Promise<SQLiteRunResult> {
   const value = JSON.stringify(d);
-  return serializeDbWrite(db, () => db.runAsync(`UPDATE kv SET v = ? WHERE ${matchingDraft}`, value, d.startedAt));
+  const write = () => db.runAsync(`UPDATE kv SET v = ? WHERE ${matchingDraft}`, value, d.startedAt);
+  if (watchActionId === undefined) return serializeDbWrite(db, write);
+  return (await withWatchAction(db, watchActionId, write)) ?? { changes: 0, lastInsertRowId: 0 };
 }
 
 export const discardDraft = (db: SQLiteDatabase, startedAt: number) =>
@@ -227,12 +300,13 @@ export const listRoutines = async (db: SQLiteDatabase) =>
 
 export const getRoutine = async (db: SQLiteDatabase, id: number) => (await listRoutines(db)).find(r => r.id === id) ?? null;
 
-export const saveRoutine = async (db: SQLiteDatabase, r: Routine) =>
+export const saveRoutine = (db: SQLiteDatabase, r: Routine) => serializeDbWrite(db, async () =>
   r.id
     ? (await db.runAsync('UPDATE routines SET name = ?, items = ? WHERE id = ?', r.name, JSON.stringify(r.items), r.id), r.id)
-    : (await db.runAsync('INSERT INTO routines (name, items) VALUES (?, ?)', r.name, JSON.stringify(r.items))).lastInsertRowId;
+    : (await db.runAsync('INSERT INTO routines (name, items) VALUES (?, ?)', r.name, JSON.stringify(r.items))).lastInsertRowId);
 
-export const deleteRoutine = (db: SQLiteDatabase, id: number) => db.runAsync('DELETE FROM routines WHERE id = ?', id);
+export const deleteRoutine = (db: SQLiteDatabase, id: number) =>
+  serializeDbWrite(db, () => db.runAsync('DELETE FROM routines WHERE id = ?', id));
 
 export async function routineBlocks(db: SQLiteDatabase, r: Routine) {
   const blocks: Block[] = [];
@@ -313,9 +387,17 @@ export const getKv = async (db: SQLiteDatabase, k: string) => (await db.getFirst
 export const setKv = (db: SQLiteDatabase, k: string, v: string | null) =>
   serializeDbWrite(db, () => v === null ? db.runAsync('DELETE FROM kv WHERE k = ?', k) : db.runAsync('REPLACE INTO kv (k, v) VALUES (?, ?)', k, v));
 
-// Deload suggestions (on unless turned off in Progression settings).
-export const deloadOn = async (db: SQLiteDatabase) => (await getKv(db, 'deload_off')) !== '1';
-export const setDeloadOn = (db: SQLiteDatabase, on: boolean) => setKv(db, 'deload_off', on ? null : '1');
+export async function getDeloadSettings(db: SQLiteDatabase) {
+  const rows = await db.getAllAsync<{ k: string; v: string }>("SELECT k, v FROM kv WHERE k IN ('deload_off', 'deload_workouts')");
+  const settings = new Map(rows.map(row => [row.k, row.v]));
+  return {
+    enabled: settings.get('deload_off') !== '1',
+    workouts: parseDeloadWorkouts(settings.get('deload_workouts') ?? '') ?? DEFAULT_DELOAD_WORKOUTS,
+  };
+}
+
+export const setDeloadSettings = (db: SQLiteDatabase, enabled: boolean, workouts: number) =>
+  serializeDbWrite(db, () => db.runAsync("REPLACE INTO kv (k, v) VALUES ('deload_off', ?), ('deload_workouts', ?)", enabled ? '0' : '1', String(workouts)));
 
 // Progression defaults: used for new/custom/imported exercises; "apply to all" also rewrites every exercise.
 export const getProgDefaults = async (db: SQLiteDatabase): Promise<Range> => {
@@ -324,7 +406,9 @@ export const getProgDefaults = async (db: SQLiteDatabase): Promise<Range> => {
 };
 export async function setProgDefaults(db: SQLiteDatabase, r: Range, applyToAll: boolean) {
   await setKv(db, 'prog_defaults', JSON.stringify(r));
-  if (applyToAll) await db.runAsync('UPDATE exercises SET rep_min = ?, rep_max = ?, increment = ?', r.rep_min, r.rep_max, r.increment);
+  if (applyToAll) await serializeDbWrite(db, () => db.runAsync(
+    'UPDATE exercises SET rep_min = ?, rep_max = ?, increment = ?', r.rep_min, r.rep_max, r.increment,
+  ));
 }
 
 // Bodyweight log: one entry per day (logging again the same day replaces it).

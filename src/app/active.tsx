@@ -12,7 +12,7 @@ import { PRPopup, type PRInfo } from '../components/PRPopup';
 import { RestTimer, cancelRestNotification } from '../components/RestTimer';
 import { Btn, Card, Txt, font, screenTheme, useTheme } from '../components/ui';
 import { WatchActions, publishWatch } from '../components/WatchSync';
-import { discardDraft, getDraft, history, makeBlock, num, saveRoutine, saveWorkout, suggestFor, updateDraft, type Draft } from '../lib/db';
+import { acknowledgeWatchAction, discardDraft, getDraft, history, makeBlock, num, saveRoutine, saveWorkout, serializeDbWrite, suggestFor, updateDraft, type Draft } from '../lib/db';
 import { isPR, plates } from '../lib/progression';
 import { removeAt } from '../lib/superset';
 import { supabase } from '../lib/supabase';
@@ -27,6 +27,7 @@ export default function Active() {
   const [d, setD] = useState<Draft | null>(null);
   const draft = useRef<Draft | null>(null);
   const closing = useRef(false);
+  const deferredEdits = useRef<((draft: Draft) => void)[] | null>(null);
   const setChecks = useRef(new Set<string>());
   const [checking, setChecking] = useState(false);
   const [pr, setPr] = useState<PRInfo | null>(null);
@@ -38,49 +39,77 @@ export default function Active() {
 
   useEffect(() => {
     let mounted = true;
-    getDraft(db).then(x => {
-      if (!mounted) return;
-      if (!x) return router.back();
-      if (x.restEnd && x.restEnd <= Date.now()) delete x.restEnd; // rest finished while away: no stray buzz on return
-      draft.current = x;
-      setD(x);
-    });
-    return () => { mounted = false; };
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    const load = () => {
+      serializeDbWrite(db, () => getDraft(db)).then(x => {
+        if (!mounted) return;
+        if (!x) return router.back();
+        if (x.restEnd && x.restEnd <= Date.now()) delete x.restEnd; // no stray buzz on return
+        draft.current = x;
+        setD(x);
+      }).catch(() => { if (mounted) retry = setTimeout(load, 1500); });
+    };
+    load();
+    return () => { mounted = false; clearTimeout(retry); };
   }, [db]);
   useEffect(() => {
-    if (d && !closing.current) void updateDraft(db, d).then(() => publishWatch(db)).catch(e => console.warn('Could not autosave workout', e));
-  }, [db, d]);
-  useEffect(() => {
     if (Platform.OS !== 'android') return;
-    const sub = BackHandler.addEventListener('hardwareBackPress', () => closing.current);
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => closing.current || deferredEdits.current !== null);
     return () => sub.remove();
   }, []);
 
-  const edit = (fn: (x: Draft) => void) => {
+  const showDraft = (next: Draft) => {
+    draft.current = next;
+    setD(next);
+  };
+
+  const edit = (change: (x: Draft) => void) => {
     if (closing.current || !draft.current) return;
-    const x: Draft = JSON.parse(JSON.stringify(draft.current));
-    fn(x);
-    draft.current = x;
-    setD(x);
+    if (deferredEdits.current) {
+      deferredEdits.current.push(change);
+      return;
+    }
+    const next: Draft = JSON.parse(JSON.stringify(draft.current));
+    change(next);
+    showDraft(next);
+    void updateDraft(db, next).then(() => publishWatch(db)).catch(e => console.warn('Could not autosave workout', e));
+  };
+
+  const saveWatchEdit = async (id: number, change: (x: Draft) => void) => {
+    if (!draft.current) return false;
+    const next: Draft = JSON.parse(JSON.stringify(draft.current));
+    change(next);
+    const result = await updateDraft(db, next, id);
+    if (result.changes) showDraft(next);
+    return result.changes > 0;
   };
 
   if (!d) return null;
 
   // Rest end time lives in the draft, so leaving the screen (or the app being killed) doesn't lose the timer.
   const restEnd = d.restEnd ?? null;
-  const setRestEnd = (t: number | null) => edit(x => { x.restEnd = t ?? undefined; });
+  const setRestEnd = (t: number | null) => edit(x => { if ((x.restEnd ?? null) === restEnd) x.restEnd = t ?? undefined; });
 
   // w/r: values set on the watch (they win over what's typed here).
-  const toggle = async (bi: number, si: number, w?: number, r?: number) => {
+  const toggle = async (bi: number, si: number, watch?: { id: number; w: number; r: number }) => {
     const current = draft.current;
     const b = current?.blocks[bi], s = b?.sets[si];
     const key = `${bi}:${si}`;
-    if (!current || !b || !s || closing.current || setChecks.current.has(key)) return;
-    if (s.done) return edit(x => { x.blocks[bi].sets[si].done = false; });
+    if (!current || !b || !s || closing.current || setChecks.current.has(key) || (!watch && deferredEdits.current)) return false;
+    if (s.done) {
+      edit(x => { x.blocks[bi].sets[si].done = false; });
+      return true;
+    }
     const sg = b.sugg[si] ?? b.sugg[b.sugg.length - 1];
-    const weight = w ?? num(s.weight) ?? sg?.weight, reps = r ?? num(s.reps) ?? sg?.reps;
-    if (weight === undefined || reps === undefined || !(weight >= 0) || !(reps > 0) || !Number.isInteger(reps)) {
-      return Alert.alert('Hmm 🐕', 'Enter a weight (0 for bodyweight) and whole reps first.');
+    const weight = watch ? watch.w : num(s.weight) ?? sg?.weight;
+    const reps = watch ? watch.r : num(s.reps) ?? sg?.reps;
+    if (weight === undefined || !Number.isFinite(weight) || weight < 0 || reps === undefined || reps <= 0 || !Number.isInteger(reps)) {
+      if (watch) {
+        await saveWatchEdit(watch.id, () => {});
+        return true;
+      }
+      Alert.alert('Hmm 🐕', 'Enter a weight (0 for bodyweight) and whole reps first.');
+      return false;
     }
     setChecks.current.add(key);
     setChecking(true);
@@ -89,29 +118,42 @@ export default function Active() {
       const latest = draft.current;
       const block = latest?.blocks[bi], set = block?.sets[si];
       if (!latest || !block || !set || closing.current || block.ex.id !== b.ex.id ||
-        set.done || set.weight !== s.weight || set.reps !== s.reps || set.warmup !== s.warmup) return;
+        set.done || set.weight !== s.weight || set.reps !== s.reps || set.warmup !== s.warmup) return false;
       const logged = block.sets.filter(o => o.done && !o.warmup).map(o => ({ weight: +o.weight, reps: +o.reps }));
       const kind = s.warmup ? null : isPR({ weight, reps }, [...hist, ...logged]);
-      edit(x => {
+      const logSet = (x: Draft) => {
         x.blocks[bi].sets[si] = { weight: String(weight), reps: String(reps), done: true, warmup: s.warmup };
         if (kind) x.prs = (x.prs ?? 0) + 1;
         if (!(block.linked && bi < latest.blocks.length - 1)) x.restEnd = Date.now() + REST_SECONDS * 1000;
-      });
+      };
+      if (watch) {
+        if (!(await saveWatchEdit(watch.id, logSet))) return true;
+      } else {
+        edit(logSet);
+      }
       void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
       if (kind) setPr({ kind, exercise: b.ex.name, weight, reps });
+      return true;
     } catch (e) {
+      if (watch) throw e;
       Alert.alert('Could not log set', String(e));
+      return false;
     } finally {
       setChecks.current.delete(key);
       setChecking(setChecks.current.size > 0);
     }
   };
 
-  const finish = async () => {
+  const finish = async (watchId?: number) => {
     const current = draft.current;
-    if (!current || closing.current || setChecks.current.size) return;
+    if (!current || closing.current || setChecks.current.size || (watchId === undefined && deferredEdits.current)) return false;
     if (!current.blocks.some(b => b.sets.some(s => s.done))) {
-      return Alert.alert('No sets logged yet', 'Complete a set before finishing your workout.');
+      if (watchId !== undefined) {
+        await saveWatchEdit(watchId, () => {});
+        return true;
+      }
+      Alert.alert('No sets logged yet', 'Complete a set before finishing your workout.');
+      return false;
     }
     closing.current = true;
     setSaving(true);
@@ -119,11 +161,19 @@ export default function Active() {
     const endedAt = Date.now();
     let hevyQueued: boolean;
     try {
-      ({ hevyQueued } = await saveWorkout(db, current, endedAt));
+      const result = await saveWorkout(db, current, endedAt, watchId);
+      if (!result.saved) {
+        closing.current = false;
+        setSaving(false);
+        return true;
+      }
+      hevyQueued = result.hevyQueued;
     } catch (e) {
       closing.current = false;
       setSaving(false);
-      return Alert.alert('Could not save', String(e));
+      if (watchId !== undefined) throw e;
+      Alert.alert('Could not save', String(e));
+      return false;
     }
     draft.current = null;
     cancelRestNotification();
@@ -133,34 +183,61 @@ export default function Active() {
     router.replace({ pathname: '/summary', params: { name: current.name, minutes, volume, sets, prs, hevy: hevyQueued ? 'queued' : 'off' } });
     if (hevyQueued) void uploadQueuedHevy(db).catch(() => {});
     void shareWorkout(current.name, summary).catch(() => {});
+    return true;
   };
 
   // Taps from the watch. Stale ones (set moved, or already in that state) are ignored.
-  const onWatch = (a: WatchAction) => {
+  const onWatch = async (a: WatchAction): Promise<boolean> => {
     const current = draft.current;
-    if (!current || closing.current) return;
-    if (a.type === 'rest') return edit(x => { x.restEnd = a.add && x.restEnd ? x.restEnd + a.add : undefined; });
-    if (a.type === 'finish') return current.blocks.some(b => b.sets.some(s => s.done)) && finish();
-    if (a.type === 'start') return;
-    const s = current.blocks[a.bi]?.sets[a.si];
-    if (!s || current.blocks[a.bi].ex.id !== a.ex || s.done === (a.type === 'set')) return;
-    return a.type === 'set' ? toggle(a.bi, a.si, a.w, a.r) : toggle(a.bi, a.si);
+    if (!current || closing.current || setChecks.current.size || deferredEdits.current) return false;
+
+    // Apply phone edits to the committed draft if they arrive while the watch transaction is in flight.
+    const pending: ((draft: Draft) => void)[] = [];
+    deferredEdits.current = pending;
+    try {
+      if (a.startedAt === undefined || a.startedAt === current.startedAt) {
+        if (a.type === 'finish') return await finish(a.id);
+        if (a.type === 'rest' && Number.isFinite(a.add)) {
+          await saveWatchEdit(a.id, x => { x.restEnd = a.add && x.restEnd ? x.restEnd + a.add : undefined; });
+          return true;
+        }
+        if (a.type === 'set' || a.type === 'undo') {
+          const block = current.blocks[a.bi];
+          const set = block?.sets[a.si];
+          if (set && block.ex.id === a.ex && set.done !== (a.type === 'set')) {
+            if (a.type === 'set') return await toggle(a.bi, a.si, a);
+            await saveWatchEdit(a.id, x => { x.blocks[a.bi].sets[a.si].done = false; });
+            return true;
+          }
+        }
+        // The already-matching state may include a phone edit whose autosave failed.
+        await saveWatchEdit(a.id, () => {});
+      } else {
+        await acknowledgeWatchAction(db, a.id);
+      }
+      return true;
+    } finally {
+      deferredEdits.current = null;
+      if (pending.length) edit(next => { for (const change of pending) change(next); });
+    }
   };
 
   const saveAsRoutine = async () => {
-    const items = d.blocks.map(b => ({ id: b.ex.id, name: b.ex.name, sets: b.sets.length, linked: b.linked }));
+    const items = d.blocks.map(b => ({
+      id: b.ex.id, name: b.ex.name, sets: Math.max(1, b.sets.filter(s => !s.warmup).length), linked: b.linked,
+    }));
     const id = await saveRoutine(db, { id: d.routineId, name: d.name.trim() || 'Routine', items });
     edit(x => { x.routineId = id; });
     Alert.alert(d.routineId ? 'Routine updated 🐾' : 'Routine saved 🐾', `"${d.name.trim() || 'Routine'}" is on the Workout tab.`);
   };
 
   const discard = () => {
-    if (closing.current) return;
+    if (closing.current || deferredEdits.current) return;
     Alert.alert('Discard workout?', 'Nothing will be saved.', [
       { text: 'Keep going', style: 'cancel' },
       { text: 'Discard', style: 'destructive', onPress: async () => {
         const current = draft.current;
-        if (!current || closing.current) return;
+        if (!current || closing.current || deferredEdits.current) return;
         closing.current = true;
         try {
           await discardDraft(db, current.startedAt);
@@ -185,7 +262,7 @@ export default function Active() {
         ...screenTheme(t),
         headerLeft: () => <Btn small variant="ghost" title="Discard" disabled={saving} onPress={discard} />,
         headerRight: () => <Btn small icon={saving ? undefined : 'check'} title={saving ? 'Saving…' : 'Finish'}
-          disabled={saving || checking} busy={saving} onPress={finish} />,
+          disabled={saving || checking} busy={saving} onPress={() => void finish()} />,
         headerTitle: () => <Elapsed since={d.startedAt} />,
       }} />
       <KeyboardAvoidingView style={{ flex: 1 }} pointerEvents={saving ? 'none' : 'auto'}
@@ -218,6 +295,8 @@ export default function Active() {
           {d.blocks.map((b, bi) => {
             const linkedNext = !!b.linked && bi < d.blocks.length - 1;
             const inSuperset = linkedNext || !!d.blocks[bi - 1]?.linked;
+            const lighter = b.deload && b.sugg.some((s, i) => s.weight < b.prev[i].weight);
+            const heavier = b.sugg.some((s, i) => s.weight > b.prev[i].weight);
             return (
             <Card key={`${b.ex.id}#${d.blocks.slice(0, bi).filter(o => o.ex.id === b.ex.id).length}`} style={[{ gap: 6 }, inSuperset && { borderLeftWidth: 6, borderLeftColor: t.superset }, linkedNext && { marginBottom: -6 }]}>
               <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 12 }}>
@@ -233,9 +312,10 @@ export default function Active() {
                     <Txt size={12} color={t.sub}>{b.ex.rep_min}–{b.ex.rep_max} reps · +{b.ex.increment} kg at top</Txt>
                     <Icon name="edit" color={t.sub} size={14} />
                   </Pressable>
-                  {b.deload ? <Txt size={12} color={t.sub}>Stuck 3 sessions. Deload about 10% and build back up.</Txt>
-                    : b.sugg.length > 0 && b.sugg[b.sugg.length - 1].weight > (b.prev[b.prev.length - 1]?.weight ?? 0)
-                      ? <Txt size={12} color={t.sub}>Time to go heavier!</Txt> : null}
+                  {lighter ? <Txt size={12} color={t.sub}>
+                    {b.deloadWorkouts ? `No weight increase for ${b.deloadWorkouts} workout${b.deloadWorkouts === 1 ? '' : 's'}. ` : ''}
+                    Deload suggested.
+                  </Txt> : heavier ? <Txt size={12} color={t.sub}>Time to go heavier!</Txt> : null}
                 </View>
                 <Pressable accessibilityRole="button" accessibilityLabel={`Remove ${b.ex.name}`}
                   style={({ pressed }) => ({ width: 44, height: 44, alignItems: 'center', justifyContent: 'center',
@@ -248,7 +328,7 @@ export default function Active() {
                 </Pressable>
               </View>
               <OrderControls items={d.blocks} index={bi} pairFrom={pairFrom} setPairFrom={setPairFrom}
-                onChange={blocks => edit(x => { x.blocks = blocks; })} />
+                onChange={update => edit(x => { x.blocks = update(x.blocks); })} />
               <View style={{ flexDirection: 'row', gap: 6, paddingHorizontal: 4 }}>
                 {['SET', 'PREV', 'KG', 'REPS', 'LOG'].map((h, i) => (
                   <Txt key={h} weight="bold" size={11} color={t.sub} style={{ width: [32, undefined, 64, 54, 44][i], flex: i === 1 ? 1 : undefined, textAlign: 'center' }}>{h}</Txt>
@@ -275,12 +355,12 @@ export default function Active() {
                     </Pressable>
                     <Txt size={13} color={t.sub} style={{ flex: 1, textAlign: 'center' }}>{p ? `${p.weight}×${p.reps}` : '—'}</Txt>
                     <TextInput style={cell} keyboardType="decimal-pad" value={s.weight} placeholder={sg ? String(sg.weight) : ''} placeholderTextColor={t.sub}
-                      editable={!saving} accessibilityLabel={`${setName}, weight in kilograms`}
-                      onChangeText={v => edit(x => { x.blocks[bi].sets[si].weight = v; })} selectTextOnFocus
+                      editable={!saving && !s.done} accessibilityLabel={`${setName}, weight in kilograms`}
+                      onChangeText={v => edit(x => { const set = x.blocks[bi]?.sets[si]; if (set && !set.done) set.weight = v; })} selectTextOnFocus
                       onFocus={() => setPlateFor(`${bi}:${si}`)} onBlur={() => setPlateFor(p => (p === `${bi}:${si}` ? null : p))} />
                     <TextInput style={{ ...cell, width: 54 }} keyboardType="number-pad" value={s.reps} placeholder={sg ? String(sg.reps) : ''} placeholderTextColor={t.sub}
-                      editable={!saving} accessibilityLabel={`${setName}, reps`}
-                      onChangeText={v => edit(x => { x.blocks[bi].sets[si].reps = v; })} selectTextOnFocus />
+                      editable={!saving && !s.done} accessibilityLabel={`${setName}, reps`}
+                      onChangeText={v => edit(x => { const set = x.blocks[bi]?.sets[si]; if (set && !set.done) set.reps = v; })} selectTextOnFocus />
                     <Pressable accessibilityRole="checkbox" accessibilityLabel={`${setName}, logged`} accessibilityState={{ checked: s.done }}
                       onPress={() => toggle(bi, si)}
                       style={({ pressed }) => ({ width: 44, height: 44, borderRadius: 12, alignItems: 'center', justifyContent: 'center',
@@ -288,7 +368,7 @@ export default function Active() {
                       <Icon name={s.done ? 'check' : 'circle'} color={s.done ? '#1E1A17' : t.sub} size={19} />
                     </Pressable>
                   </View>
-                  {plateW !== undefined && plateW > 0 && <Txt size={12} color={t.primaryDark} style={{ textAlign: 'center' }}>{plateText(plateW)}</Txt>}
+                  {plateW !== undefined && Number.isFinite(plateW) && plateW > 0 && <Txt size={12} color={t.primaryDark} style={{ textAlign: 'center' }}>{plateText(plateW)}</Txt>}
                   </View>
                 );
               })}
@@ -307,7 +387,7 @@ export default function Active() {
           {d.blocks.length === 0 && <Txt color={t.sub} style={{ textAlign: 'center', marginVertical: 20 }}>Add an exercise to get started 🐾</Txt>}
           <Btn icon="plus" title="Add exercise" onPress={() => setPicking(true)} />
           {d.blocks.length > 0 && <Btn variant="ghost" icon="save" title={d.routineId ? 'Update routine' : 'Save as routine'} onPress={saveAsRoutine} />}
-          {d.blocks.length > 0 && <Txt size={12} color={t.sub} style={{ textAlign: 'center' }}>Tap the circle to log a set. Empty fields use the suggested numbers. Tap a set number for warm-up and delete options.</Txt>}
+          {d.blocks.length > 0 && <Txt size={12} color={t.sub} style={{ textAlign: 'center' }}>Tap the circle to log or uncheck a set. Uncheck a logged set to edit it. Tap a set number for warm-up and delete options.</Txt>}
         </ScrollView>
       </KeyboardAvoidingView>
 
@@ -351,17 +431,20 @@ async function shareWorkout(title: string, summary: ReturnType<typeof summarize>
 }
 
 function summarize(d: Draft, endedAt: number) {
-  const done = d.blocks.flatMap(b => b.sets.filter(s => s.done));
+  const completed = d.blocks.map(b => ({
+    name: b.ex.name,
+    sets: b.sets.filter(s => s.done).map(s => ({ weight: num(s.weight)!, reps: num(s.reps)!, warmup: s.warmup })),
+  })).filter(b => b.sets.length > 0);
+  const done = completed.flatMap(b => b.sets);
   return {
     minutes: Math.round((endedAt - d.startedAt) / 60000),
-    volume: done.reduce((a, s) => a + +s.weight * +s.reps, 0),
+    volume: done.reduce((a, s) => a + s.weight * s.reps, 0),
     sets: done.length,
     prs: d.prs ?? 0,
-    exercises: d.blocks.filter(b => b.sets.some(s => s.done)).map(b => {
-      const sets = b.sets.filter(s => s.done);
+    exercises: completed.map(({ name, sets }) => {
       const working = sets.filter(s => !s.warmup);
-      const best = (working.length ? working : sets).reduce((a, s) => (+s.weight > +a.weight || (+s.weight === +a.weight && +s.reps > +a.reps) ? s : a));
-      return { name: b.ex.name, sets: sets.length, best: `${best.weight} kg × ${best.reps}` };
+      const best = (working.length ? working : sets).reduce((a, s) => (s.weight > a.weight || (s.weight === a.weight && s.reps > a.reps) ? s : a));
+      return { name, sets: sets.length, best: `${best.weight} kg × ${best.reps}` };
     }),
   };
 }

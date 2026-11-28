@@ -7,7 +7,7 @@ type Props<T extends Linkable> = {
   index: number;
   pairFrom: number | null; // index whose "Superset" was tapped; the next "Pair" tap joins that exercise
   setPairFrom: (i: number | null) => void;
-  onChange: (items: T[]) => void;
+  onChange: (update: (items: T[]) => T[]) => void;
 };
 
 // ↑ ↓ to reorder (a superset moves as one), "Superset" → then "Pair" on any other exercise, "Unlink" to split off.
@@ -28,17 +28,17 @@ export function OrderControls<T extends Linkable>({ items, index, pairFrom, setP
     }
     return (
       <View style={{ flexDirection: 'row' }}>
-        {chip('🔗 Pair with this', () => { onChange(pair(items, pairFrom, index)); setPairFrom(null); }, { on: true })}
+        {chip('🔗 Pair with this', () => { onChange(current => pair(current, pairFrom, index)); setPairFrom(null); }, { on: true })}
       </View>
     );
   }
 
   return (
     <View style={{ flexDirection: 'row', gap: 6, flexWrap: 'wrap' }}>
-      {chip('↑', () => onChange(moveGroup(items, index, -1)), { disabled: s === 0, a11y: 'Move up' })}
-      {chip('↓', () => onChange(moveGroup(items, index, 1)), { disabled: e === items.length - 1, a11y: 'Move down' })}
+      {chip('↑', () => onChange(current => moveGroup(current, index, -1)), { disabled: s === 0, a11y: 'Move up' })}
+      {chip('↓', () => onChange(current => moveGroup(current, index, 1)), { disabled: e === items.length - 1, a11y: 'Move down' })}
       {inGroup(items, index)
-        ? chip('Unlink', () => onChange(detach(items, index)), { a11y: 'Remove from superset' })
+        ? chip('Unlink', () => onChange(current => detach(current, index)), { a11y: 'Remove from superset' })
         : items.length > 1 && chip('🔗 Superset', () => setPairFrom(index))}
     </View>
   );

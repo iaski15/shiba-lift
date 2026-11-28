@@ -66,7 +66,7 @@ ${r.skipped} already imported, skipped.` : ''));
     if (pick.canceled) return;
     try {
       const b = parseBackup(await (await fetch(pick.assets[0].uri)).text(), SCHEMA);
-      Alert.alert('Restore this backup?', `From ${new Date(b.exportedAt).toLocaleString()}: ${b.tables.workouts.length} workouts. It replaces everything on this phone.`, [
+      Alert.alert('Restore this backup?', `From ${new Date(b.exportedAt).toLocaleString()}: ${b.tables.workouts.length} workouts. This replaces your current workout data and settings.`, [
         { text: 'Cancel', style: 'cancel' },
         { text: 'Restore', style: 'destructive', onPress: async () => {
           try { await restoreAll(db, b); load(); Alert.alert('Restored 🐾', 'Your history is back.'); }
@@ -94,6 +94,7 @@ ${r.skipped} already imported, skipped.` : ''));
       </View>
 
       <Btn variant="ghost" title="⚙️ Progression settings" onPress={() => router.push('/settings')} />
+      <Btn variant="ghost" title="Injection tracker" onPress={() => router.push('/injections')} />
       <HevyCard onSynced={load} />
       <Btn variant="ghost" title={importing ? 'Importing…' : '📥 Import Hevy workouts (CSV)'} disabled={importing} onPress={importHevy} />
       <View style={{ flexDirection: 'row', gap: 8 }}>

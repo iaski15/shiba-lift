@@ -5,6 +5,7 @@ import android.content.pm.ApplicationInfo
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.getValue
@@ -15,7 +16,6 @@ import com.google.android.gms.wearable.DataEvent
 import com.google.android.gms.wearable.DataEventBuffer
 import com.google.android.gms.wearable.DataItem
 import com.google.android.gms.wearable.DataMapItem
-import com.google.android.gms.wearable.PutDataMapRequest
 import com.google.android.gms.wearable.Wearable
 import org.json.JSONObject
 
@@ -52,7 +52,6 @@ const val REST_MS = 120_000L // same as the phone's REST_SECONDS; only used to s
 class MainActivity : ComponentActivity(), DataClient.OnDataChangedListener {
     private val data by lazy { Wearable.getDataClient(this) }
     private var state by mutableStateOf<PhoneState?>(null)
-    private var lastId = 0L
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -66,6 +65,7 @@ class MainActivity : ComponentActivity(), DataClient.OnDataChangedListener {
 
     override fun onResume() {
         super.onResume()
+        WatchOutbox.resume(this)
         data.addListener(this, Uri.parse("wear://*$STATE"), DataClient.FILTER_LITERAL)
         data.getDataItems(Uri.parse("wear://*$STATE")).addOnSuccessListener { items ->
             items.lastOrNull()?.let(::read)
@@ -84,25 +84,21 @@ class MainActivity : ComponentActivity(), DataClient.OnDataChangedListener {
 
     private fun read(item: DataItem) {
         val json = DataMapItem.fromDataItem(item).dataMap.getString("json") ?: return
-        state = parseState(json).also { deleteHandled(it.ack); showOngoing(this, it.workout) }
-    }
-
-    // The phone has handled every tap up to `ack`: drop those data items so they don't pile up.
-    private fun deleteHandled(ack: Long) {
-        data.getDataItems(Uri.parse("wear://*$ACTIONS"), DataClient.FILTER_PREFIX).addOnSuccessListener { items ->
-            val done = items.map { it.uri }.filter { (it.lastPathSegment?.toLongOrNull() ?: Long.MAX_VALUE) <= ack }
-            items.release()
-            done.forEach { data.deleteDataItems(it) }
-        }
+        val next = runCatching { parseState(json) }.getOrNull() ?: return
+        WatchOutbox.acknowledge(this, next.ack)
+        if (next.ack < (state?.ack ?: 0)) return
+        state = next
+        showOngoing(this, next.workout)
     }
 
     // Sends a tap to the phone and shows its expected result right away (`local`); the phone's next state replaces it.
     private fun act(action: JSONObject, local: (Workout) -> Workout?) {
-        val id = maxOf(System.currentTimeMillis(), lastId + 1).also { lastId = it }
-        action.put("id", id)
+        state?.workout?.let { action.put("startedAt", it.startedAt) }
+        if (!WatchOutbox.add(this, action)) {
+            Toast.makeText(this, "Couldn't save the tap. Try again.", Toast.LENGTH_SHORT).show()
+            return
+        }
         state = state?.let { s -> s.copy(workout = s.workout?.let(local)) }
-        val req = PutDataMapRequest.create("$ACTIONS$id").apply { dataMap.putString("json", action.toString()) }
-        data.putDataItem(req.asPutDataRequest().setUrgent())
     }
 
     companion object {

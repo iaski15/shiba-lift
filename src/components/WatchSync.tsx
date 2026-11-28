@@ -1,90 +1,128 @@
 import { router } from 'expo-router';
 import { useSQLiteContext, type SQLiteDatabase } from 'expo-sqlite';
 import { useEffect, useRef } from 'react';
+import { AppState } from 'react-native';
 import ShibaWear from '../../modules/shiba-wear';
-import { getDraft, getKv, getRoutine, listRoutines, newDraft, routineBlocks, setKv, startDraft } from '../lib/db';
+import { acknowledgeWatchAction, getDraft, getRoutine, getWatchAck, getWatchSnapshot, newDraft, routineBlocks, serializeDbWrite, startDraft } from '../lib/db';
 import { newActions, watchState, type WatchAction } from '../lib/watch';
 
-let ack = 0; // id of the last watch tap handled (persisted as kv watch_ack)
-let activeHandler: ((a: WatchAction) => unknown) | null = null;
-let opening = false;
-const pending: WatchAction[] = [];
-let timer: ReturnType<typeof setTimeout> | undefined;
+type ActionHandler = (action: WatchAction) => Promise<boolean>;
+let activeHandler: ActionHandler | null = null;
+let requestDrain: (() => void) | undefined;
+let publishTimer: ReturnType<typeof setTimeout> | undefined;
+let publishTail = Promise.resolve();
 
-// Sends the current draft to the watch, and keeps the app alive while there is one (so Samsung's battery saver can't
-// kill it mid-workout and leave watch taps waiting). Debounced: typing a weight is many draft saves.
+function sendWatchState(db: SQLiteDatabase) {
+  const wear = ShibaWear;
+  if (!wear) return Promise.resolve();
+  const result = publishTail.then(async () => {
+    const { draft, routines, ack } = await getWatchSnapshot(db);
+    wear.setWorkoutActive(!!draft);
+    await wear.publish(watchState(draft, routines, ack));
+  });
+  publishTail = result.catch(() => {});
+  return result;
+}
+
+// Debounce draft edits and serialize state sends so a delayed send cannot put an older acknowledgment back.
 export function publishWatch(db: SQLiteDatabase) {
   if (!ShibaWear) return;
-  clearTimeout(timer);
-  timer = setTimeout(async () => {
-    const d = await getDraft(db);
-    ShibaWear!.setWorkoutActive(!!d);
-    ShibaWear!.publish(watchState(d, await listRoutines(db), ack)).catch(() => {});
+  clearTimeout(publishTimer);
+  publishTimer = setTimeout(() => {
+    void sendWatchState(db).catch(() => requestDrain?.());
   }, 300);
 }
 
-// Rendered by the active-workout screen once its draft has loaded: watch taps then go through the same code as a tap
-// on the phone (PR check, rest timer, finish + Hevy post).
-export function WatchActions({ onAction }: { onAction: (a: WatchAction) => unknown }) {
+export function WatchActions({ onAction }: { onAction: ActionHandler }) {
   const latest = useRef(onAction);
   useEffect(() => { latest.current = onAction; });
   useEffect(() => {
-    let mounted = true;
-    let tail = Promise.resolve();
-    const run = (a: WatchAction) => {
-      const action = tail.then(() => mounted ? latest.current(a) : undefined);
-      tail = action.then(() => {}, () => {});
-      return action;
-    };
+    const run: ActionHandler = action => latest.current(action);
     activeHandler = run;
-    opening = false;
-    for (const a of pending.splice(0)) void run(a).catch(() => {});
-    return () => {
-      mounted = false;
-      if (activeHandler === run) activeHandler = null;
-    };
+    requestDrain?.();
+    return () => { if (activeHandler === run) activeHandler = null; };
   }, []);
   return null;
 }
 
-async function handle(db: SQLiteDatabase, a: WatchAction) {
-  if (activeHandler) return activeHandler(a);
-  const d = await getDraft(db);
-  if (a.type === 'start') {
-    if (d) return; // a workout is already going: the watch gets it with the next publish
-    const r = a.routineId ? await getRoutine(db, a.routineId) : null;
-    const draft = newDraft(r?.name ?? 'Workout', r ? await routineBlocks(db, r) : [], r?.id ?? undefined);
-    if (!(await startDraft(db, draft))) return;
-  } else {
-    if (!d) return;
-    pending.push(a);
+async function handle(db: SQLiteDatabase, action: WatchAction): Promise<boolean> {
+  if (action.type !== 'start' && activeHandler) return activeHandler(action);
+
+  const draft = await serializeDbWrite(db, () => getDraft(db));
+  if (action.type === 'start') {
+    if (draft) {
+      await acknowledgeWatchAction(db, action.id);
+    } else {
+      const routine = action.routineId ? await getRoutine(db, action.routineId) : null;
+      const next = newDraft(routine?.name ?? 'Workout', routine ? await routineBlocks(db, routine) : [], routine?.id);
+      if (await startDraft(db, next, action.id)) router.navigate('/active');
+    }
+    return true;
   }
-  if (!opening) { opening = true; router.push('/active'); }
+
+  if (!draft || (action.startedAt !== undefined && action.startedAt !== draft.startedAt)) {
+    await acknowledgeWatchAction(db, action.id);
+    return true;
+  }
+  // Opening the screen only arranges for the handler to become ready. The tap stays on the watch until then.
+  if (activeHandler) return activeHandler(action);
+  router.navigate('/active');
+  return false;
 }
 
-// Mounted once at the root: picks up watch taps (also ones made while the app was closed) and tells the watch the state.
 export function WatchSync() {
   const db = useSQLiteContext();
   useEffect(() => {
-    if (!ShibaWear) return;
-    let busy = Promise.resolve();
-    const drain = () => {
-      busy = busy.then(async () => {
-        const acts = newActions(await ShibaWear!.pendingActions(), ack, Date.now());
-        if (!acts.length) return;
-        ack = acts[acts.length - 1].id;
-        await setKv(db, 'watch_ack', String(ack));
-        for (const a of acts) await handle(db, a);
-        publishWatch(db); // new ack lets the watch delete its handled taps
-      }).catch(() => {});
+    const wear = ShibaWear;
+    if (!wear) return;
+    let mounted = true;
+    let busy = false;
+    let requested = false;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+
+    const drain = async () => {
+      if (!mounted) return;
+      if (busy) { requested = true; return; }
+      busy = true;
+      clearTimeout(retry);
+      let retryNeeded = false;
+      try {
+        const ack = await getWatchAck(db);
+        const actions = newActions(await wear.pendingActions(), ack);
+        for (const action of actions) {
+          if (!mounted) return;
+          if (!(await handle(db, action))) { retryNeeded = true; break; }
+        }
+      } catch {
+        retryNeeded = true;
+      } finally {
+        // Publish progress even if a later tap failed. The first unfinished tap remains queued.
+        if (mounted) {
+          try { await sendWatchState(db); } catch { retryNeeded = true; }
+        }
+        busy = false;
+        if (mounted && requested) {
+          requested = false;
+          void drain();
+        } else if (mounted && retryNeeded) {
+          retry = setTimeout(() => void drain(), 1500);
+        }
+      }
     };
-    getKv(db, 'watch_ack').then(v => {
-      ack = Number(v) || 0;
-      publishWatch(db);
-      drain();
-    });
-    const sub = ShibaWear.addListener('onAction', drain);
-    return () => sub.remove();
+
+    const request = () => { void drain(); };
+    requestDrain = request;
+    const data = wear.addListener('onAction', request);
+    const foreground = AppState.addEventListener('change', state => { if (state === 'active') request(); });
+    request();
+    return () => {
+      mounted = false;
+      if (requestDrain === request) requestDrain = undefined;
+      clearTimeout(retry);
+      clearTimeout(publishTimer);
+      data.remove();
+      foreground.remove();
+    };
   }, [db]);
   return null;
 }

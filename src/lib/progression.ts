@@ -77,11 +77,17 @@ export function overload(sessions: Session[]) {
   return { up, byWorkout, current, best };
 }
 
-// Stalled = the last 3 sessions all at the same top weight, and neither of the later two got more total reps than the first.
-// Once deloaded the top weight changes, so it can't fire again until you're stuck at a new weight.
-export function stalled(sessions: Session[]) {
-  const l = sessions.slice(-3);
-  return l.length === 3 && l[0].top > 0 && l.every(s => s.top === l[0].top) && l[1].reps <= l[0].reps && l[2].reps <= l[0].reps;
+export const DEFAULT_DELOAD_WORKOUTS = 3;
+
+export function parseDeloadWorkouts(text: string) {
+  const count = Number(text);
+  return /^\d+$/.test(text.trim()) && count > 0 && Number.isSafeInteger(count + 1) ? count : null;
+}
+
+// Top working weights, newest first. A changed weight starts a new baseline.
+export function stalled(weights: number[], workouts: number) {
+  if (weights.length <= workouts || !(weights[0] > 0)) return false;
+  return weights.slice(1, workouts + 1).every(weight => weight === weights[0]);
 }
 export const deloadWeight = (top: number, inc: number) => Math.max(0, Math.min(top - inc, round(Math.round((top * 0.9) / inc) * inc)));
 
@@ -101,9 +107,10 @@ export const DEFAULT_RANGE: Range ={ rep_min: 8, rep_max: 12, increment: 2.5 };
 
 // Text fields -> Range, or an error message to show.
 export function parseRange(f: { rep_min: string; rep_max: string; increment: string }): Range | string {
-  const rep_min = Number(f.rep_min), rep_max = Number(f.rep_max), increment = Number(f.increment.replace(',', '.'));
+  const rep_min = Number(f.rep_min), rep_max = Number(f.rep_max), enteredIncrement = Number(f.increment.replace(',', '.'));
+  const increment = round(enteredIncrement);
   if (!Number.isInteger(rep_max) || rep_max < 1 || rep_max > 100) return 'Reps to move up must be a whole number from 1 to 100.';
   if (!Number.isInteger(rep_min) || rep_min < 1 || rep_min > rep_max) return `Reps to start again at must be a whole number from 1 to ${rep_max}.`;
-  if (!Number.isFinite(increment) || increment <= 0 || increment > 100) return 'Weight to add must be more than 0 kg (e.g. 2.5).';
-  return { rep_min, rep_max, increment: Math.round(increment * 100) / 100 };
+  if (!Number.isFinite(increment) || increment <= 0 || enteredIncrement > 100) return 'Enter a weight increment from 0.01 to 100 kg (e.g. 2.5).';
+  return { rep_min, rep_max, increment };
 }
